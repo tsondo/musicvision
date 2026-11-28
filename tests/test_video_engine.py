@@ -430,3 +430,90 @@ class TestFullLengthTail:
 
         assert calls == ([(outs[-2].video_path, subs[-2])] if expect else [])
         assert all(o.frames is None and o.lead_in is None for o in outs)  # nothing held after the scene
+
+
+class TestVocalStemConditioning:
+    """HuMo listens to the separated vocal stem; the clip keeps the full mix."""
+
+    def _scene_engine(self, he, **config):
+        engine = object.__new__(he.HumoEngine)
+        engine._bundle = object()
+        engine.config = HumoConfig(seed=1, **config)
+        return engine
+
+    def test_generate_encodes_stem_but_muxes_and_sizes_from_the_mix(self, monkeypatch, tmp_path):
+        import numpy as np
+
+        import musicvision.video.humo_engine as he
+
+        seen: dict = {}
+        engine = TestFullLengthTail()._engine(monkeypatch, he, seen)
+        mix, stem = tmp_path / "mix.wav", tmp_path / "stem.wav"
+        monkeypatch.setattr(he, "_audio_duration", lambda p: {mix: 60 / 25, stem: 97 / 25}[p])
+        monkeypatch.setattr(engine, "_decode_latent", lambda n: np.arange(n), raising=False)
+
+        out = engine.generate(he.HumoInput("p", tmp_path / "r.png", mix, tmp_path / "o.mp4", conditioning_audio=stem))
+
+        assert seen["audio"][0] == stem
+        assert seen["muxed"] == mix
+        assert out.frames_generated == 60  # length comes from audio_segment
+
+    def _run_scene(self, monkeypatch, tmp_path, he, engine, counts, vocal, durations=None):
+        subs = [tmp_path / f"s_sub_{i:02d}.wav" for i in range(len(counts))]
+        for s in subs:
+            s.touch()
+        total = sum(counts) / 25
+        monkeypatch.setattr(he, "_audio_duration", lambda p: (durations or {}).get(p, total))
+        sliced: list = []
+        monkeypatch.setattr(
+            "musicvision.utils.audio.slice_audio",
+            lambda src, out, start, end, **kw: sliced.append((src, out.name, round(start * 25), round(end * 25))),
+        )
+        inputs: list = []
+        monkeypatch.setattr(
+            engine, "generate", lambda inp: inputs.append(inp) or he.HumoOutput(inp.output_path, 0, 0.0), raising=False,
+        )
+        engine.generate_scene("p", tmp_path / "r.png", tmp_path / "s.wav", tmp_path / "out", "s", total,
+                              subclip_frame_counts=counts, subclip_audio_paths=subs if len(counts) > 1 else None,
+                              vocal_audio=vocal)
+        return inputs, sliced
+
+    def test_sub_clips_get_matching_stem_slices_and_tail_context_from_the_stem(self, monkeypatch, tmp_path):
+        import musicvision.video.humo_engine as he
+
+        stem = tmp_path / "s_vocal.wav"
+        stem.touch()
+        inputs, sliced = self._run_scene(monkeypatch, tmp_path, he, self._scene_engine(he), [97, 97, 49], stem)
+
+        assert [i.conditioning_audio.name for i in inputs] == [f"s_sub_{k:02d}_vocal.wav" for k in range(3)]
+        assert [i.audio_segment.name for i in inputs] == [f"s_sub_{k:02d}.wav" for k in range(3)]
+        assert sliced == [
+            (stem, "s_sub_00_vocal.wav", 0, 97),
+            (stem, "s_sub_01_vocal.wav", 97, 194),
+            (stem, "s_sub_02_vocal.wav", 194, 243),
+            (stem, "s_sub_02_ctx.wav", 146, 243),  # full-length tail window, also from the stem
+        ]
+
+    def test_single_clip_scene_uses_the_stem(self, monkeypatch, tmp_path):
+        import musicvision.video.humo_engine as he
+
+        stem = tmp_path / "s_vocal.wav"
+        stem.touch()
+        inputs, _ = self._run_scene(monkeypatch, tmp_path, he, self._scene_engine(he), [60], stem)
+        assert inputs[0].conditioning_audio == stem
+
+    @pytest.mark.parametrize("case", ["disabled", "missing", "wrong_length", "none"])
+    def test_falls_back_to_the_mix(self, monkeypatch, tmp_path, case):
+        import musicvision.video.humo_engine as he
+
+        stem = tmp_path / "s_vocal.wav"
+        if case != "missing":
+            stem.touch()
+        engine = self._scene_engine(he, use_vocal_stem=(case != "disabled"))
+        durations = {stem: 5.0} if case == "wrong_length" else None  # scene is 243 frames = 9.72 s
+        inputs, sliced = self._run_scene(
+            monkeypatch, tmp_path, he, engine, [97, 97, 49], None if case == "none" else stem, durations,
+        )
+
+        assert all(i.conditioning_audio is None for i in inputs)
+        assert [s[0].name for s in sliced] == ["s.wav"]  # only the tail context, from the mix

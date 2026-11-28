@@ -398,6 +398,10 @@ class HumoConfig(BaseModel):
     # dissolve over the N frames before the cut. Softer, but ghosts briefly when the
     # two takes differ (double features for a few frames); 8 is a reasonable value.
     tail_dissolve_frames: int = Field(0, ge=0, le=24)
+    # Condition on the scene's separated vocal stem instead of the full mix when
+    # intake produced one. Lip sync follows the voice better and instruments are
+    # not mistaken for speech. Clips still carry the full mix for preview.
+    use_vocal_stem: bool = True
     sampler: str = "uni_pc"           # "uni_pc" or "euler"
     lora: str | None = None           # LoRA key from weight_registry (e.g. "lightx2v_i2v_480p")
     seed: int | None = None           # global seed (overridden by per-clip HumoInput.seed)

@@ -151,6 +151,17 @@ def _resolve_scene_audio(proj: ProjectService, scene, audio_path: Path) -> Path:
     return segment
 
 
+def _resolve_scene_vocal(proj: ProjectService, scene) -> Path | None:
+    """Return the scene's separated vocal stem for audio-driven engines, if any.
+
+    None when the scene has no stem or lip sync is disabled (the engine then
+    gets the silent segment from ``_resolve_scene_audio``).
+    """
+    if not scene.audio_segment_vocal or not scene.effective_lip_sync:
+        return None
+    return proj.resolve_path(scene.audio_segment_vocal)
+
+
 # ---------------------------------------------------------------------------
 # Request/Response schemas
 # ---------------------------------------------------------------------------
@@ -995,6 +1006,7 @@ def _job_regenerate_video(params: dict, ctx: JobContext) -> dict:
             duration=scene.duration,
             subclip_frame_counts=scene.subclip_frame_counts,
             subclip_audio_paths=subclip_audio,
+            vocal_audio=_resolve_scene_vocal(proj, scene),
         )
 
         scene.upscaled_clip = None  # new video: any old upscale is stale
@@ -1656,6 +1668,7 @@ def _job_generate_videos(params: dict, ctx: JobContext) -> dict:
                         duration=scene.duration,
                         subclip_frame_counts=scene.subclip_frame_counts,
                         subclip_audio_paths=subclip_audio,
+                        vocal_audio=_resolve_scene_vocal(proj, scene),
                     )
 
                     scene.upscaled_clip = None  # new video: any old upscale is stale

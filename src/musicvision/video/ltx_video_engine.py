@@ -391,6 +391,7 @@ class LtxVideoEngine(VideoEngine):
         duration: float,
         subclip_frame_counts: list[int] | None = None,
         subclip_audio_paths: list[Path] | None = None,
+        vocal_audio: Path | None = None,
     ) -> list[VideoResult]:
         """Generate video for a full scene, splitting into sub-clips if needed."""
         if not self._loaded:
