@@ -99,6 +99,10 @@ class HumoInput:
     # audio_segment's length) are saved. Used for a scene's short last sub-clip:
     # sampled short, HuMo frames it differently and the cut jumps (#30).
     context_audio: Path | None = None
+    # Audio the model listens to, when different from audio_segment (same length):
+    # the vocal stem. audio_segment still sets the clip length and is what gets
+    # muxed into the clip for preview.
+    conditioning_audio: Path | None = None
     # With context_audio: also return this many of the frames just before the
     # kept part (HumoOutput.lead_in), for dissolving into the previous sub-clip.
     dissolve_frames: int = 0
@@ -279,7 +283,7 @@ class HumoEngine:
         # itself 4k+1) and trim back to n_frames after decoding. Frames past the
         # audio's end get silent audio features and are the ones trimmed.
         gen_frames = _round_up_to_4k1(n_frames)
-        gen_audio = inp.audio_segment
+        gen_audio = inp.conditioning_audio or inp.audio_segment
         # Frames sampled before the part we keep (context_audio is the longer window).
         lead_frames = 0
         if inp.context_audio is not None:
@@ -357,6 +361,7 @@ class HumoEngine:
         duration: float,
         subclip_frame_counts: list[int] | None = None,
         subclip_audio_paths: list[Path] | None = None,
+        vocal_audio: Path | None = None,
     ) -> list[HumoOutput]:
         """
         Generate video for a full scene, splitting into sub-clips when duration > 3.88s.
@@ -369,6 +374,12 @@ class HumoEngine:
             When on, sub-clip N+1 uses the last frame of sub-clip N as its reference
             image. Off by default: it compounds artifacts and does not make boundaries
             smoother (HuMo's reference is identity, not the first frame). See #30.
+
+        Vocal stem (config.use_vocal_stem, default True): when *vocal_audio* is
+        given, the model is conditioned on it instead of the full mix. Lip sync
+        follows the voice better, and instruments no longer read as speech. Clips
+        still carry the full mix for preview. Falls back to the mix if the stem
+        is missing or its length does not match the scene audio.
 
         Short last sub-clip (#30): sampled over the scene's last MAX_FRAMES frames
         (overlapping the previous sub-clip) and only its tail is kept, so it is
@@ -383,6 +394,7 @@ class HumoEngine:
             raise RuntimeError("Call load() before generate_scene()")
 
         output_dir.mkdir(parents=True, exist_ok=True)
+        vocal = _usable_vocal_stem(vocal_audio, audio_segment) if self.config.use_vocal_stem else None
 
         # --- Frame-plan path (preferred) ---
         if subclip_frame_counts is not None:
@@ -393,6 +405,7 @@ class HumoEngine:
                     reference_image=reference_image,
                     audio_segment=audio_segment,
                     output_path=output_path,
+                    conditioning_audio=vocal,
                 ))
                 return [result]
 
@@ -417,11 +430,19 @@ class HumoEngine:
                 sub_id = f"{scene_id}_{suffix}"
                 sub_out = output_dir / f"{sub_id}.mp4"
 
+                sub_vocal = None
+                if vocal is not None:
+                    sub_vocal = _slice_frames(
+                        vocal, sum(subclip_frame_counts[:i]), subclip_frame_counts[i],
+                        sub_audio.with_name(f"{sub_audio.stem}_vocal.wav"),
+                    )
+
                 context_audio = None
                 dissolve = self.config.tail_dissolve_frames if subclip_frame_counts[-1] < MAX_FRAMES else 0
                 if i == n_sub - 1 and subclip_frame_counts[i] < MAX_FRAMES:
                     context_audio = _slice_tail_context(
-                        audio_segment, sum(subclip_frame_counts), sub_audio.with_name(f"{sub_audio.stem}_ctx.wav"),
+                        vocal or audio_segment, sum(subclip_frame_counts),
+                        sub_audio.with_name(f"{sub_audio.stem}_ctx.wav"),
                     )
 
                 result = self.generate(HumoInput(
@@ -430,6 +451,7 @@ class HumoEngine:
                     audio_segment=sub_audio,
                     output_path=sub_out,
                     context_audio=context_audio,
+                    conditioning_audio=sub_vocal,
                     dissolve_frames=dissolve if context_audio is not None else 0,
                     keep_frames=dissolve > 0 and i == n_sub - 2,
                 ))
@@ -1236,6 +1258,35 @@ def _mux_clip_audio(video_path: Path, audio_path: Path) -> None:
         log.warning("Audio mux failed for %s: %s — keeping silent video", video_path.name, exc)
         if tmp_path.exists():
             tmp_path.unlink()
+
+
+def _usable_vocal_stem(vocal_audio: Path | None, scene_audio: Path) -> Path | None:
+    """Return the vocal stem if it can stand in for the scene audio, else None (use the mix)."""
+    if vocal_audio is None:
+        return None
+    if not vocal_audio.exists():
+        log.warning("Vocal stem %s not found; conditioning on the full mix", vocal_audio.name)
+        return None
+    # A stem left over from before the scene's boundaries were edited would be out of sync.
+    if abs(_audio_duration(vocal_audio) - _audio_duration(scene_audio)) * FPS > 1.0:
+        log.warning(
+            "Vocal stem %s does not match %s in length; conditioning on the full mix",
+            vocal_audio.name, scene_audio.name,
+        )
+        return None
+    return vocal_audio
+
+
+def _slice_frames(audio: Path, start_frame: int, n_frames: int, out_path: Path) -> Path | None:
+    """Slice *n_frames* of audio starting at *start_frame*; None if slicing fails."""
+    try:
+        from musicvision.utils.audio import slice_audio
+
+        slice_audio(audio, out_path, start_frame / FPS, (start_frame + n_frames) / FPS)
+        return out_path
+    except Exception as exc:
+        log.warning("Could not slice %s: %s; conditioning on the full mix for this sub-clip", audio.name, exc)
+        return None
 
 
 def _slice_tail_context(scene_audio: Path, total_frames: int, out_path: Path) -> Path | None:

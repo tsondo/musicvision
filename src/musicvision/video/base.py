@@ -63,6 +63,7 @@ class VideoEngine(ABC):
         duration: float,
         subclip_frame_counts: list[int] | None = None,
         subclip_audio_paths: list[Path] | None = None,
+        vocal_audio: Path | None = None,
     ) -> list[VideoResult]:
         """Generate video for a full scene, splitting into sub-clips if needed.
 
@@ -70,6 +71,10 @@ class VideoEngine(ABC):
         (from ``engine_registry.plan_subclips``), those pre-computed values
         are used directly.  Otherwise the engine falls back to its own
         float-based splitting logic.
+
+        *vocal_audio* is the scene's separated vocal stem, if there is one.
+        Engines whose motion is driven by the audio (HuMo lip sync) condition
+        on it instead of the full mix; others ignore it.
 
         Subclasses should override this method for engine-specific behaviour
         (e.g. last-frame continuity chaining in HuMo).

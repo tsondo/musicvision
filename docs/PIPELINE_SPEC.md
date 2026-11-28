@@ -521,6 +521,7 @@ humo:
   denoising_steps: 50
   block_swap_count: 0
   sub_clip_continuity: false
+  use_vocal_stem: true      # condition on the separated vocal stem instead of the full mix
   tail_dissolve_frames: 0   # 0 = hard cut into a scene's short last sub-clip; N = dissolve over N frames (e.g. 8)
   lora: null
   seed: null

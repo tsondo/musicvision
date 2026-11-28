@@ -583,6 +583,7 @@ def cmd_generate_video(args: argparse.Namespace) -> None:
                     duration=scene.duration,
                     subclip_frame_counts=scene.subclip_frame_counts,
                     subclip_audio_paths=subclip_audio,
+                    vocal_audio=svc.resolve_path(scene.audio_segment_vocal) if scene.audio_segment_vocal else None,
                 )
                 if outputs:
                     if len(outputs) == 1:
