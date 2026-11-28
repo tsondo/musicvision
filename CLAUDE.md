@@ -202,6 +202,7 @@ Run manually. Each has different hardware requirements — see docs/TESTING.md a
 ## Key Constraints
 
 - HuMo max output: 97 frames (~3.88s at 25fps). Scenes >4s are auto-split into sub-clips.
+- HuMo sub-clips stay at the full 97 frames; don't balance them shorter (88/87-frame clips made every boundary jump more, #30). A short last sub-clip is sampled over the scene's last 97 frames (overlapping the previous clip) and only its tail is kept — sampled short, it comes out framed differently (boundary jump 31 vs ~6). That cut is hard by default; `tail_dissolve_frames: N` in the HuMo config cross-dissolves it over N frames instead (softer, slight ghosting).
 - Sub-clips all use the scene's reference image. Chaining (last frame of N → reference for N+1, `sub_clip_continuity`) is off by default: it compounds grain/speckle each hop and does not smooth boundaries, because HuMo's reference sets identity, not the first frame (#30).
 - FLUX and HuMo run sequentially (different stages), never simultaneously. Models fully unloaded between stages.
 - Primary GPU (5090) runs DiT/UNet. Secondary GPU (4080, ~14 GB usable — shares the display) runs encoders/VAE, sequentially offloaded per component. This split is managed by `utils/gpu.py`.

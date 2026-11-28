@@ -94,6 +94,17 @@ class HumoInput:
     audio_segment: Path     # WAV — exact clip duration
     output_path: Path       # destination MP4 (silent)
     seed: int | None = None
+    # Optional longer audio window that ENDS where audio_segment ends. When set,
+    # the clip is sampled over this whole window and only the last frames (the
+    # audio_segment's length) are saved. Used for a scene's short last sub-clip:
+    # sampled short, HuMo frames it differently and the cut jumps (#30).
+    context_audio: Path | None = None
+    # With context_audio: also return this many of the frames just before the
+    # kept part (HumoOutput.lead_in), for dissolving into the previous sub-clip.
+    dissolve_frames: int = 0
+    # Return the saved frames in HumoOutput.frames (the previous sub-clip needs
+    # them for the dissolve; re-reading the MP4 would add an encode generation).
+    keep_frames: bool = False
 
 
 @dataclass
@@ -106,6 +117,8 @@ class HumoOutput:
     # HuMo never generates audio. The field exists so callers can treat
     # HumoOutput and VideoResult (LTX-2) uniformly.
     generated_audio_path: Path | None = None
+    frames: Any = None   # saved frames, only when HumoInput.keep_frames
+    lead_in: Any = None  # frames preceding the kept tail, only when HumoInput.dissolve_frames
 
 
 # ---------------------------------------------------------------------------
@@ -266,6 +279,15 @@ class HumoEngine:
         # itself 4k+1) and trim back to n_frames after decoding. Frames past the
         # audio's end get silent audio features and are the ones trimmed.
         gen_frames = _round_up_to_4k1(n_frames)
+        gen_audio = inp.audio_segment
+        # Frames sampled before the part we keep (context_audio is the longer window).
+        lead_frames = 0
+        if inp.context_audio is not None:
+            ctx_frames = min(MAX_FRAMES, math.ceil(_audio_duration(inp.context_audio) * FPS - 1e-6))
+            if ctx_frames > n_frames:
+                gen_audio = inp.context_audio
+                lead_frames = ctx_frames - n_frames
+                gen_frames = _round_up_to_4k1(ctx_frames)
         log.info(
             "Generating %d frames (%.2fs) for %s%s",
             n_frames, n_frames / FPS, inp.output_path.name,
@@ -283,7 +305,7 @@ class HumoEngine:
         image_cond = self._encode_image(inp.reference_image, gen_frames)
         self._offload("vae")
 
-        audio_embeds = self._encode_audio(inp.audio_segment, gen_frames)
+        audio_embeds = self._encode_audio(gen_audio, gen_frames)
         self._offload("whisper")
 
         # Resolve seed: use provided seed or generate a random one so the result
@@ -304,7 +326,10 @@ class HumoEngine:
 
         # Step 6-7: decode and save — reload VAE on encoder GPU for decode
         self._reload("vae")
-        frames = self._decode_latent(video_latent)[:n_frames]
+        decoded = self._decode_latent(video_latent)
+        frames = decoded[lead_frames:lead_frames + n_frames]
+        n_lead_in = min(inp.dissolve_frames, lead_frames)
+        lead_in = decoded[lead_frames - n_lead_in:lead_frames] if n_lead_in > 0 else None
         self._offload("vae")
         _save_mp4(frames, inp.output_path, fps=FPS)
 
@@ -318,6 +343,8 @@ class HumoEngine:
             frames_generated=n_frames,
             duration_seconds=duration,
             seed_used=seed,
+            frames=frames if inp.keep_frames else None,
+            lead_in=lead_in,
         )
 
     def generate_scene(
@@ -342,6 +369,12 @@ class HumoEngine:
             When on, sub-clip N+1 uses the last frame of sub-clip N as its reference
             image. Off by default: it compounds artifacts and does not make boundaries
             smoother (HuMo's reference is identity, not the first frame). See #30.
+
+        Short last sub-clip (#30): sampled over the scene's last MAX_FRAMES frames
+        (overlapping the previous sub-clip) and only its tail is kept, so it is
+        framed like the others. config.tail_dissolve_frames > 0 additionally
+        cross-dissolves the end of the previous sub-clip into it over that many
+        frames (0 = hard cut, the default).
 
         Returns:
             List of HumoOutput (one per sub-clip, or a single item for short scenes).
@@ -368,6 +401,7 @@ class HumoEngine:
             suffixes = _sub_clip_suffixes(n_sub)
             outputs: list[HumoOutput] = []
             current_reference = reference_image
+            prev_audio: Path | None = None
 
             for i in range(n_sub):
                 sub_audio = (
@@ -383,12 +417,28 @@ class HumoEngine:
                 sub_id = f"{scene_id}_{suffix}"
                 sub_out = output_dir / f"{sub_id}.mp4"
 
+                context_audio = None
+                dissolve = self.config.tail_dissolve_frames if subclip_frame_counts[-1] < MAX_FRAMES else 0
+                if i == n_sub - 1 and subclip_frame_counts[i] < MAX_FRAMES:
+                    context_audio = _slice_tail_context(
+                        audio_segment, sum(subclip_frame_counts), sub_audio.with_name(f"{sub_audio.stem}_ctx.wav"),
+                    )
+
                 result = self.generate(HumoInput(
                     text_prompt=text_prompt,
                     reference_image=current_reference,
                     audio_segment=sub_audio,
                     output_path=sub_out,
+                    context_audio=context_audio,
+                    dissolve_frames=dissolve if context_audio is not None else 0,
+                    keep_frames=dissolve > 0 and i == n_sub - 2,
                 ))
+                if result.lead_in is not None and outputs and outputs[-1].frames is not None:
+                    _dissolve_clip_end(outputs[-1].video_path, outputs[-1].frames, result.lead_in, prev_audio)
+                if outputs:
+                    outputs[-1].frames = None  # free the previous clip's frames
+                result.lead_in = None
+                prev_audio = sub_audio
                 outputs.append(result)
 
                 if self.config.sub_clip_continuity and i < n_sub - 1:
@@ -1186,6 +1236,54 @@ def _mux_clip_audio(video_path: Path, audio_path: Path) -> None:
         log.warning("Audio mux failed for %s: %s — keeping silent video", video_path.name, exc)
         if tmp_path.exists():
             tmp_path.unlink()
+
+
+def _slice_tail_context(scene_audio: Path, total_frames: int, out_path: Path) -> Path | None:
+    """Slice the last MAX_FRAMES frames of a scene's audio for its short last sub-clip.
+
+    A sub-clip sampled well below MAX_FRAMES comes out framed differently from its
+    full-length neighbours (#30: boundary jump 31 vs 5-6). The last sub-clip is
+    therefore sampled over a full-length window that overlaps the previous
+    sub-clip, and only its final frames are kept. Returns None (plain short clip)
+    if the scene audio does not match the frame plan or slicing fails.
+    """
+    try:
+        from musicvision.utils.audio import slice_audio
+
+        if abs(_audio_duration(scene_audio) * FPS - total_frames) > 1.0:
+            log.warning(
+                "Scene audio %s does not match the %d-frame plan; short last sub-clip", scene_audio.name, total_frames,
+            )
+            return None
+        slice_audio(scene_audio, out_path, (total_frames - MAX_FRAMES) / FPS, total_frames / FPS)
+        return out_path
+    except Exception as exc:
+        log.warning("Could not slice tail context from %s: %s; short last sub-clip", scene_audio.name, exc)
+        return None
+
+
+def _dissolve_clip_end(video_path: Path, frames: Any, lead_in: Any, audio_path: Path | None) -> None:
+    """Cross-dissolve the last frames of a saved clip into *lead_in* and re-save it.
+
+    *lead_in* are the next sub-clip's frames for the same moments (it was sampled
+    over an overlapping window), so the picture fades from one take to the other
+    while both stay in sync with the audio. Re-encoded from the in-memory frames.
+    """
+    import numpy as np
+
+    def to_np(x: Any) -> Any:
+        return np.asarray(x.cpu() if hasattr(x, "cpu") else x)
+
+    out, lead = to_np(frames).copy(), to_np(lead_in)
+    n = min(len(out), len(lead))
+    if n == 0:
+        return
+    w = (np.arange(1, n + 1, dtype=np.float32) / (n + 1)).reshape(-1, 1, 1, 1)
+    out[-n:] = (out[-n:] * (1 - w) + lead[-n:] * w).round().astype(out.dtype)
+    _save_mp4(out, video_path, fps=FPS)
+    if audio_path is not None:
+        _mux_clip_audio(video_path, audio_path)
+    log.info("Dissolved the last %d frames of %s into the next sub-clip", n, video_path.name)
 
 
 def _round_up_to_4k1(n: int) -> int:

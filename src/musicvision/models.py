@@ -393,6 +393,11 @@ class HumoConfig(BaseModel):
     # gives no boundary continuity, and feeding decoded frames back compounds grain and
     # speckle (~7x by the 5th sub-clip in testing, #30). Every sub-clip uses the scene image.
     sub_clip_continuity: bool = False
+    # A scene's short last sub-clip is sampled over a full-length window that overlaps
+    # the previous sub-clip (#30). 0 = hard cut between them (default); N > 0 = cross-
+    # dissolve over the N frames before the cut. Softer, but ghosts briefly when the
+    # two takes differ (double features for a few frames); 8 is a reasonable value.
+    tail_dissolve_frames: int = Field(0, ge=0, le=24)
     sampler: str = "uni_pc"           # "uni_pc" or "euler"
     lora: str | None = None           # LoRA key from weight_registry (e.g. "lightx2v_i2v_480p")
     seed: int | None = None           # global seed (overridden by per-clip HumoInput.seed)
