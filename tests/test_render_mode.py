@@ -91,6 +91,14 @@ def test_preset_shift_matches_guidance(quality, shift):
     assert (cfg.scale_t == 1.0) == (shift == 1.5)  # low shift only where CFG is off
 
 
+def test_final_preset_matches_default_config_resolution_and_steps():
+    """The final preset is 544p / 50 steps, same as a default project (720p does not fit on 32 GB)."""
+    final, default = HumoConfig.from_quality("final"), HumoConfig()
+    assert (final.resolution, final.denoising_steps) == ("544p", 50)
+    assert (final.resolution, final.denoising_steps) == (default.resolution, default.denoising_steps)
+    assert final.block_swap_count == 0
+
+
 def test_default_humo_config_is_guided_with_shift_5():
     cfg = HumoConfig()
     assert cfg.scale_t > 1.0 and cfg.shift == 5.0
