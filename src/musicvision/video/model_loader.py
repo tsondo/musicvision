@@ -581,9 +581,11 @@ class FP8ScaledLinear(__import__("torch").nn.Module):
         # _scaled_mm requires: A (input) = e4m3fn (row-major), B (weight.t()) = e5m2 (col-major).
         # Compute scale_a so that x / scale_a fits in fp8_e4m3fn range [-448, 448].
         fp8_max = torch.finfo(torch.float8_e4m3fn).max  # 448.0
-        x_abs_max = x.abs().amax().clamp(min=1e-12)
+        # aminmax instead of x.abs().amax(): no full-size temporary.
+        x_min, x_max = x.aminmax()
+        x_abs_max = torch.maximum(-x_min, x_max).clamp(min=1e-12)
         scale_a = (x_abs_max / fp8_max).to(torch.float32)
-        x_scaled = (x.float() / scale_a).to(torch.float8_e4m3fn).contiguous()
+        x_scaled = _scale_to_fp8(x, scale_a)
 
         # weight is (out, in) contiguous (row-major).
         # .t() yields (in, out) in column-major — exactly what cuBLASLt needs.
@@ -591,7 +593,7 @@ class FP8ScaledLinear(__import__("torch").nn.Module):
         w_t = self.weight.t()
         scale_b = self.scale
         out = torch._scaled_mm(
-            x_scaled.view(-1, x_scaled.shape[-1]).contiguous(),
+            x_scaled,
             w_t,
             scale_a=scale_a,
             scale_b=scale_b,
@@ -781,6 +783,28 @@ def apply_lora(model: Any, lora_path: Path, dit_device: Any, lora_scale: float =
         lora_patched, bias_applied, weight_applied, lora_skipped, lora_scale,
     )
     return lora_patched
+
+
+# Rows converted to fp8 per slice in _scale_to_fp8 (bounds the float32 temporaries).
+_FP8_CAST_CHUNK_ELEMENTS = 64 * 1024 * 1024
+
+
+def _scale_to_fp8(x: Any, scale_a: Any) -> Any:
+    """Return ``(x.float() / scale_a)`` as a contiguous 2-D float8_e4m3fn matrix (rows, features).
+
+    Done in row slices: converting the whole tensor at once holds two float32
+    copies of it, which for the FFN's 13824-wide hidden layer is ~2x 2.7 GiB at
+    544p and ~2x 4.8 GiB at 720p per call and ran the RTX 5090 out of memory.
+    The result is bit-identical to the one-shot conversion.
+    """
+    import torch
+
+    x2 = x.reshape(-1, x.shape[-1])
+    out = torch.empty(x2.shape, dtype=torch.float8_e4m3fn, device=x.device)
+    rows = max(1, _FP8_CAST_CHUNK_ELEMENTS // max(1, x2.shape[-1]))
+    for start in range(0, x2.shape[0], rows):
+        out[start:start + rows] = (x2[start:start + rows].float() / scale_a).to(torch.float8_e4m3fn)
+    return out
 
 
 def _fp8_supported(device: Any) -> bool:
