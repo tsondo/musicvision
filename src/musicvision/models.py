@@ -427,8 +427,12 @@ class HumoConfig(BaseModel):
                 tier=HumoTier.FP8_SCALED, resolution="480p", denoising_steps=6,
                 shift=1.5, scale_t=1.0, scale_a=1.0, lora="lightx2v_i2v_480p",
             ),
+            # 544p, not 720p: 544p is the largest size that runs with the whole DiT on a
+            # 32 GB GPU (54 s/step on an RTX 5090). 720p needs block swap 30 and takes
+            # 165 s/step (~2 h 20 min per 97-frame clip); the upscaler takes it from here.
+            # 50 steps gave better lip sync and motion than 20 in review; 30-40 untested.
             HumoQuality.FINAL: dict(
-                tier=HumoTier.FP8_SCALED, resolution="720p", denoising_steps=50, shift=5.0,
+                tier=HumoTier.FP8_SCALED, resolution="544p", denoising_steps=50, shift=5.0,
             ),
         }
         params = presets[quality]
