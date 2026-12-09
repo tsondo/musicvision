@@ -204,8 +204,8 @@ class LtxVideoEngine(VideoEngine):
             except Exception:
                 log.warning("Audio conditioning failed, generating without audio sync", exc_info=True)
 
-        # Run pipeline — use output_type="latent" to skip audio VAE decode
-        # (we discard generated audio anyway; assembly muxes the original song)
+        # Run pipeline with output_type="latent": video and audio latents come back
+        # denormalized and unpacked, and are decoded below on the secondary GPU.
         result = self._pipe(
             image=image,
             prompt=input.text_prompt,
@@ -272,7 +272,7 @@ class LtxVideoEngine(VideoEngine):
 
         # Decode and save generated audio
         generated_audio_path = None
-        if raw_audio_latents is not None and hasattr(self._pipe, "audio_vae"):
+        if raw_audio_latents is not None and hasattr(self._pipe, "audio_vae") and hasattr(self._pipe, "vocoder"):
             try:
                 generated_audio_path = self._decode_and_save_audio(
                     raw_audio_latents, input.output_path,
@@ -325,40 +325,40 @@ class LtxVideoEngine(VideoEngine):
         return latents
 
     def _decode_and_save_audio(self, audio_latents, video_path: Path) -> Path | None:
-        """Decode audio latents via audio_vae and save as WAV alongside the video."""
+        """Decode audio latents to a waveform and save it as WAV alongside the video.
+
+        Two steps, as in the diffusers LTX-2 pipeline: the audio VAE decodes the
+        latents to mel spectrograms, then the vocoder turns those into a waveform.
+        """
         import torch
         import torchaudio
 
         audio_vae = self._pipe.audio_vae
+        vocoder = self._pipe.vocoder
         vae_device = self.device_map.encoder_device
 
         from accelerate.hooks import remove_hook_from_module
-        remove_hook_from_module(audio_vae, recurse=True)
-        audio_vae.to(vae_device)
+        for module in (audio_vae, vocoder):
+            remove_hook_from_module(module, recurse=True)
+            module.to(vae_device)
 
-        audio_latents = audio_latents.to(device=vae_device, dtype=audio_vae.dtype)
-
-        with torch.no_grad():
-            if hasattr(audio_vae, "decode"):
-                waveform = audio_vae.decode(audio_latents).sample
-            elif hasattr(self._pipe, "_decode_audio"):
-                waveform = self._pipe._decode_audio(audio_latents)
-            else:
-                log.warning("No audio decode method found on audio_vae or pipeline")
-                audio_vae.to("cpu")
-                return None
-
-        # waveform shape: (batch, channels, samples) or (channels, samples)
-        if waveform.dim() == 3:
-            waveform = waveform[0]
-
-        waveform = waveform.clamp(-1, 1).cpu()
-        audio_vae.to("cpu")
-        torch.cuda.empty_cache()
+        try:
+            audio_latents = audio_latents.to(device=vae_device, dtype=audio_vae.dtype)
+            with torch.no_grad():
+                mel = audio_vae.decode(audio_latents, return_dict=False)[0]
+                waveform = vocoder(mel)
+            # waveform shape: (batch, channels, samples)
+            if waveform.dim() == 3:
+                waveform = waveform[0]
+            waveform = waveform.float().clamp(-1, 1).cpu()
+        finally:
+            audio_vae.to("cpu")
+            vocoder.to("cpu")
+            torch.cuda.empty_cache()
 
         # Save as WAV — .gen_audio.wav suffix
         audio_path = video_path.with_suffix(".gen_audio.wav")
-        sample_rate = 16000  # LTX-2 audio VAE native rate
+        sample_rate = int(vocoder.config.output_sampling_rate)
 
         torchaudio.save(str(audio_path), waveform, sample_rate)
         log.info("Generated audio saved: %s (%.2fs)", audio_path.name, waveform.shape[-1] / sample_rate)

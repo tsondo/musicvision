@@ -36,6 +36,10 @@ that starting point, not re-describe the static scene.
 The reference image already establishes composition, lighting, subject placement, and \
 environment. Focus your prompt entirely on motion and change.
 
+The clip is ONE short continuous shot of a few seconds. Describe a single action that \
+can happen in that time, in the location shown in the reference image. If the scene \
+text covers several actions, pick the one the reference image shows.
+
 DO include:
 - Physical motion (body movement, gestures, expression shifts, hair/clothing dynamics)
 - Camera movement (slow push-in, pan, tracking, static hold with subject motion)
@@ -47,6 +51,7 @@ DO NOT include:
 - Static scene description already visible in the reference image
 - Song or audio references ("as the music swells...")
 - Temporal sequencing ("then", "next", "suddenly")
+- A change of location, a cut, or a camera move that leaves the starting frame's setting
 - Abstract emotional language ("hopeful", "melancholic")
 - Instructions to the model ("generate", "create", "render")
 

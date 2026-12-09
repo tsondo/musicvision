@@ -487,7 +487,8 @@ def cmd_generate_video(args: argparse.Namespace) -> None:
     needs_prompts = [s for s in targets if not s.effective_video_prompt]
     if needs_prompts:
         print(f"Generating video prompts for {len(needs_prompts)} scene(s)…")
-        generate_video_prompts_batch(needs_prompts, svc.config.style_sheet, config=svc.config)
+        for scene, prompt in zip(needs_prompts, generate_video_prompts_batch(needs_prompts, svc.config)):
+            scene.video_prompt = prompt
         svc.save_scenes()
 
     # Pre-compute sub-clip frame plans
@@ -588,6 +589,8 @@ def cmd_generate_video(args: argparse.Namespace) -> None:
                 if outputs:
                     if len(outputs) == 1:
                         scene.video_clip = str(outputs[0].video_path.relative_to(svc.paths.root))
+                        gen_audio = outputs[0].generated_audio_path
+                        scene.generated_audio = str(gen_audio.relative_to(svc.paths.root)) if gen_audio else None
                     else:
                         from musicvision.models import ApprovalStatus, SubClip
                         suffixes = sub_clip_suffixes(len(outputs))
